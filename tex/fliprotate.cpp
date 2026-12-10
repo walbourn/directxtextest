@@ -91,6 +91,11 @@ namespace
         #endif
     #endif
     };
+
+    inline bool IsErrorTooLarge(float f, float threshold)
+    {
+        return (fabsf(f) > threshold) != 0;
+    }
 }
 
 //-------------------------------------------------------------------------------------
@@ -217,6 +222,59 @@ bool TEXTest::Test04()
                     _wmakepath_s( szDestPath, MAX_PATH, nullptr, tempDir, tname, L".dds" );
 
                     SaveScratchImage( szDestPath, DDS_FLAGS_NONE, image );
+
+                    // Validate non-WIC
+                    ScratchImage image2;
+                    hr = FlipRotate(*srcimage.GetImage(0, 0, 0), dwFlags | TEX_FR_FORCE_NON_WIC, image2);
+                    if (hr == HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED))
+                    {
+                        // Skips cases that are not supported (packed formats, 1bpp, etc.)
+                    }
+                    else if (FAILED(hr))
+                    {
+                        success = false;
+                        pass = false;
+                        printe("Failed flip/rotating [nowic] (HRESULT %08X) using %08X:\n%ls\n", static_cast<unsigned int>(hr), static_cast<unsigned int>(dwFlags), szPath);
+                    }
+                    else
+                    {
+                        if (((rotateMode == TEX_FR_ROTATE90) || (rotateMode == TEX_FR_ROTATE270))
+                            && (image2.GetMetadata().width != srcimage.GetMetadata().height
+                                || image2.GetMetadata().height != srcimage.GetMetadata().width))
+                        {
+                            success = false;
+                            pass = false;
+                            printe("Failed flip/rotating [nowic] result is %zu x %zu:\n",
+                                image2.GetMetadata().width, image2.GetMetadata().height);
+                            printe("\n...(check) %zu x %zu:\n%ls\n", srcimage.GetMetadata().height, srcimage.GetMetadata().width, szPath);
+                        }
+                        else if (((rotateMode == TEX_FR_ROTATE0) || (rotateMode == TEX_FR_ROTATE180))
+                            && (image2.GetMetadata().width != srcimage.GetMetadata().width
+                                || image2.GetMetadata().height != srcimage.GetMetadata().height))
+                        {
+                            success = false;
+                            pass = false;
+                            printe("Failed flip/rotating [nowic] result is %zu x %zu:\n",
+                                image2.GetMetadata().width, image2.GetMetadata().height);
+                            printe("\n...(check) %zu x %zu:\n%ls\n", srcimage.GetMetadata().width, srcimage.GetMetadata().height, szPath);
+                        }
+                        else
+                        {
+                            float mse, mseV[4];
+                            hr = ComputeMSE(*image.GetImage(0, 0, 0), *image2.GetImage(0, 0, 0), mse, mseV);
+                            if (FAILED(hr))
+                            {
+                                success = false;
+                                printe("Failed comparing WIC vs non-WIC image data (HRESULT %08X)\n", static_cast<unsigned int>(hr));
+                            }
+
+                            if (IsErrorTooLarge(mse, 0.0001f))
+                            {
+                                success = false;
+                                printe("Failed comparing WIC vs. non-WIC image data (%f)\n", mse);
+                            }
+                        }
+                    }
                 }
             }
 
@@ -294,6 +352,97 @@ bool TEXTest::Test04()
                         _wmakepath_s( szDestPath, MAX_PATH, nullptr, tempDir, tname, L".dds" );
 
                         SaveToDDSFile( imageComplex.GetImages(), imageComplex.GetImageCount(), imageComplex.GetMetadata(), DDS_FLAGS_NONE, szDestPath );
+
+                        // Validate non-WIC
+                        ScratchImage imageComplex2;
+                        hr = FlipRotate(srcimage.GetImages(), srcimage.GetImageCount(), srcimage.GetMetadata(),
+                            dwFlags| TEX_FR_FORCE_NON_WIC, imageComplex2);
+                        if (hr == HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED))
+                        {
+                            // Skips cases that are not supported (packed formats, 1bpp, etc.)
+                        }
+                        else if (FAILED(hr))
+                        {
+                            success = false;
+                            pass = false;
+                            printe("Failed flip/rotating complex [nowic] (HRESULT %08X) using %08X:\n%ls\n", static_cast<unsigned int>(hr), static_cast<unsigned int>(dwFlags), szPath);
+                        }
+                        else
+                        {
+                            const TexMetadata& metadata3 = imageComplex2.GetMetadata();
+
+                            if (((rotateMode == TEX_FR_ROTATE90) || (rotateMode == TEX_FR_ROTATE270))
+                                && (metadata3.width != srcimage.GetMetadata().height
+                                    || metadata3.height != srcimage.GetMetadata().width))
+                            {
+                                success = false;
+                                pass = false;
+                                printe("Failed flip/rotating [nowic] complex result is %zu x %zu:\n",
+                                    metadata3.width, metadata3.height);
+                                printe("\n...(check) %zu x %zu:\n%ls\n", srcimage.GetMetadata().height, srcimage.GetMetadata().width, szPath);
+                            }
+                            else if (((rotateMode == TEX_FR_ROTATE0) || (rotateMode == TEX_FR_ROTATE180))
+                                && (metadata3.width != srcimage.GetMetadata().width
+                                    || metadata3.height != srcimage.GetMetadata().height))
+                            {
+                                success = false;
+                                pass = false;
+                                printe("Failed flip/rotating complex [nowic] result is %zu x %zu:\n",
+                                    metadata3.width, metadata3.height);
+                                printe("\n...(check) %zu x %zu:\n%ls\n", srcimage.GetMetadata().width, srcimage.GetMetadata().height, szPath);
+                            }
+                            else if (metadata3.mipLevels != check->mipLevels
+                                || metadata3.depth != check->depth
+                                || metadata3.arraySize != check->arraySize
+                                || metadata3.miscFlags != check->miscFlags
+                                || metadata3.format != check->format
+                                || metadata3.dimension != check->dimension)
+                            {
+                                success = false;
+                                pass = false;
+                                printe("Failed flip/rotating complex [nowic] result:\n%ls\n", szPath);
+                                printmeta(&metadata3);
+                                printmetachk(check);
+                            }
+                            else if (imageComplex.GetImageCount() != imageComplex2.GetImageCount())
+                            {
+                                success = false;
+                                pass = false;
+                                printe("Failed flip/rotating complex [nowic] image count %zu vs %zu:\n%ls\n",
+                                    imageComplex.GetImageCount(), imageComplex2.GetImageCount(), szPath);
+                            }
+                            else
+                            {
+                                auto img1 = imageComplex.GetImages();
+                                auto img2 = imageComplex2.GetImages();
+                                for(size_t j = 0; j < imageComplex.GetImageCount(); ++j)
+                                {
+                                    if (img1[j].width != img2[j].width
+                                        || img1[j].height != img2[j].height
+                                        || img1[j].format != img2[j].format)
+                                    {
+                                        success = false;
+                                        pass = false;
+                                        printe("Failed flip/rotating complex [nowic] image %zu size/format mismatch:\n%ls\n", j, szPath);
+                                    }
+
+                                    float mse, mseV[4];
+                                    hr = ComputeMSE(img1[j], img2[j], mse, mseV);
+                                    if (FAILED(hr))
+                                    {
+                                        success = false;
+                                        printe("Failed comparing WIC vs non-WIC complex image %zu data (HRESULT %08X)\n", j, static_cast<unsigned int>(hr));
+                                    }
+
+                                    if (IsErrorTooLarge(mse, 0.0001f))
+                                    {
+                                        success = false;
+                                        printe("Failed comparing WIC vs. non-WIC complex image %zu data (%f)\n", j, mse);
+                                        break;
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
