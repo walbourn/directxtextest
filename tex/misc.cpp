@@ -403,6 +403,330 @@ bool TEXTest::Test09()
     }
 #endif // !BUILD_BVT_ONLY
 
+    // Copy compressed blocks from DDS files, including the small mip levels.
+    {
+        const struct
+        {
+            TexMetadata metadata;
+            const wchar_t* fname;
+        } files[] =
+        {
+            { { 32, 32, 1, 1, 1, 0, 0, DXGI_FORMAT_BC1_UNORM, TEX_DIMENSION_TEXTURE2D }, MEDIA_PATH L"testdxt1.dds" },
+#ifndef BUILD_BVT_ONLY
+            { { 256, 256, 1, 1, 1, 0, 0, DXGI_FORMAT_BC2_UNORM, TEX_DIMENSION_TEXTURE2D }, MEDIA_PATH L"windowslogo_DXT3.dds" },
+            { { 256, 256, 1, 1, 9, 0, 0, DXGI_FORMAT_BC6H_SF16, TEX_DIMENSION_TEXTURE2D }, MEDIA_PATH L"bc6h_sf16.dds" },
+            { { 256, 256, 1, 1, 9, 0, 0, DXGI_FORMAT_BC7_UNORM, TEX_DIMENSION_TEXTURE2D }, MEDIA_PATH L"bc7_unorm.dds" },
+#endif
+        };
+
+        for (const auto& file : files)
+        {
+            ret = ExpandEnvironmentStringsW(file.fname, szPath, MAX_PATH);
+            if (!ret || ret > MAX_PATH)
+            {
+                printe("ERROR: ExpandEnvironmentStrings FAILED\n");
+                return false;
+            }
+
+            ScratchImage source;
+            hr = LoadFromDDSFile(szPath, DDS_FLAGS_NONE, &metadata, source);
+            if (FAILED(hr))
+            {
+                success = false;
+                printe("Failed loading BC dds (%08X):\n%ls\n", static_cast<unsigned int>(hr), szPath);
+                continue;
+            }
+            if (memcmp(&metadata, &file.metadata, sizeof(TexMetadata)) != 0)
+            {
+                success = false;
+                printe("Metadata error in BC DDS:\n%ls\n", szPath);
+                printmeta(&metadata);
+                printmetachk(&file.metadata);
+                continue;
+            }
+
+            for (size_t mip = 0; mip < metadata.mipLevels; ++mip)
+            {
+                const Image* src = source.GetImage(mip, 0, 0);
+                const size_t bytesPerBlock = metadata.format == DXGI_FORMAT_BC1_UNORM ? 8 : 16;
+                const struct
+                {
+                    Rect rect;
+                    size_t xOffset, yOffset;
+                    size_t srcBlockX, srcBlockY, dstBlockX, dstBlockY, blockWidth, blockHeight;
+                } copies[] =
+                {
+                    { { 0, 0, src->width, src->height }, 0, 0,
+                        0, 0, 0, 0, (src->width + 3) / 4, (src->height + 3) / 4 },
+                    { { 4, 4, 8, 8 }, 12, 8, 1, 1, 3, 2, 2, 2 },
+                    { { 5, 6, 6, 5 }, 9, 5, 1, 1, 2, 1, 2, 2 },
+                };
+                const size_t copyCount = (src->width >= 32 && src->height >= 32) ? std::size(copies) : 1;
+                for (size_t index = 0; index < copyCount; ++index)
+                {
+                    const auto& copy = copies[index];
+                    ScratchImage image;
+                    hr = image.Initialize2D(src->format, src->width, src->height, 1, 1);
+                    if (FAILED(hr))
+                    {
+                        success = false;
+                        printe("Failed initializing BC destination (%08X):\n%ls\n",
+                            static_cast<unsigned int>(hr), szPath);
+                        continue;
+                    }
+
+                    const Image* dst = image.GetImage(0, 0, 0);
+                    memset(dst->pixels, 0xcd, dst->slicePitch);
+                    hr = CopyRectangle(*src, copy.rect, *dst, TEX_FILTER_DEFAULT, copy.xOffset, copy.yOffset);
+                    if (FAILED(hr))
+                    {
+                        success = false;
+                        printe("Failed BC file copy mip %zu case %zu (%08X):\n%ls\n",
+                            mip, index, static_cast<unsigned int>(hr), szPath);
+                        continue;
+                    }
+
+                    bool match = true;
+                    const uint8_t untouched[16] =
+                    {
+                        0xcd, 0xcd, 0xcd, 0xcd, 0xcd, 0xcd, 0xcd, 0xcd,
+                        0xcd, 0xcd, 0xcd, 0xcd, 0xcd, 0xcd, 0xcd, 0xcd,
+                    };
+                    for (size_t y = 0; y < (dst->height + 3) / 4; ++y)
+                    {
+                        for (size_t x = 0; x < (dst->width + 3) / 4; ++x)
+                        {
+                            const uint8_t* expected = untouched;
+                            if (x >= copy.dstBlockX && x < copy.dstBlockX + copy.blockWidth
+                                && y >= copy.dstBlockY && y < copy.dstBlockY + copy.blockHeight)
+                            {
+                                expected = src->pixels + (copy.srcBlockY + y - copy.dstBlockY) * src->rowPitch
+                                    + (copy.srcBlockX + x - copy.dstBlockX) * bytesPerBlock;
+                            }
+                            if (memcmp(dst->pixels + y * dst->rowPitch + x * bytesPerBlock, expected, bytesPerBlock) != 0)
+                            {
+                                match = false;
+                            }
+                        }
+                    }
+                    if (!match)
+                    {
+                        success = false;
+                        printe("BC file copy data mismatch mip %zu case %zu:\n%ls\n", mip, index, szPath);
+                    }
+                }
+            }
+        }
+    }
+
+    // Copy compressed blocks without conversion (synthetic data also works in BVT mode).
+    {
+        const struct
+        {
+            DXGI_FORMAT format;
+            size_t bytesPerBlock;
+        } formats[] =
+        {
+            { DXGI_FORMAT_BC1_TYPELESS, 8 },
+            { DXGI_FORMAT_BC1_UNORM, 8 },
+            { DXGI_FORMAT_BC1_UNORM_SRGB, 8 },
+            { DXGI_FORMAT_BC2_TYPELESS, 16 },
+            { DXGI_FORMAT_BC2_UNORM, 16 },
+            { DXGI_FORMAT_BC2_UNORM_SRGB, 16 },
+            { DXGI_FORMAT_BC3_TYPELESS, 16 },
+            { DXGI_FORMAT_BC3_UNORM, 16 },
+            { DXGI_FORMAT_BC3_UNORM_SRGB, 16 },
+            { DXGI_FORMAT_BC4_TYPELESS, 8 },
+            { DXGI_FORMAT_BC4_UNORM, 8 },
+            { DXGI_FORMAT_BC4_SNORM, 8 },
+            { DXGI_FORMAT_BC5_TYPELESS, 16 },
+            { DXGI_FORMAT_BC5_UNORM, 16 },
+            { DXGI_FORMAT_BC5_SNORM, 16 },
+            { DXGI_FORMAT_BC6H_TYPELESS, 16 },
+            { DXGI_FORMAT_BC6H_UF16, 16 },
+            { DXGI_FORMAT_BC6H_SF16, 16 },
+            { DXGI_FORMAT_BC7_TYPELESS, 16 },
+            { DXGI_FORMAT_BC7_UNORM, 16 },
+            { DXGI_FORMAT_BC7_UNORM_SRGB, 16 },
+        };
+
+        const struct
+        {
+            const char* name;
+            size_t srcWidth, srcHeight, dstWidth, dstHeight;
+            Rect rect;
+            size_t xOffset, yOffset;
+            size_t srcBlockX, srcBlockY, dstBlockX, dstBlockY, blockWidth, blockHeight;
+        } copies[] =
+        {
+            { "full image", 20, 16, 24, 20, { 0, 0, 20, 16 }, 0, 0, 0, 0, 0, 0, 5, 4 },
+            { "aligned offsets", 20, 16, 24, 20, { 4, 4, 8, 8 }, 12, 8, 1, 1, 3, 2, 2, 2 },
+            { "unaligned offsets", 20, 16, 24, 20, { 5, 6, 6, 5 }, 9, 5, 1, 1, 2, 1, 2, 2 },
+            { "single pixel", 20, 16, 24, 20, { 6, 5, 1, 1 }, 3, 2, 1, 1, 0, 0, 1, 1 },
+            { "last block", 20, 16, 24, 20, { 16, 12, 4, 4 }, 20, 16, 4, 3, 5, 4, 1, 1 },
+            { "partial edge block", 7, 5, 11, 9, { 4, 4, 3, 1 }, 8, 8, 1, 1, 2, 2, 1, 1 },
+            { "non-multiple of four", 7, 5, 11, 9, { 0, 0, 7, 5 }, 4, 4, 0, 0, 1, 1, 2, 2 },
+            { "1x1 mip", 1, 1, 1, 1, { 0, 0, 1, 1 }, 0, 0, 0, 0, 0, 0, 1, 1 },
+            { "2x3 mip", 2, 3, 2, 3, { 0, 0, 2, 3 }, 0, 0, 0, 0, 0, 0, 1, 1 },
+            { "3x2 mip", 3, 2, 3, 2, { 0, 0, 3, 2 }, 0, 0, 0, 0, 0, 0, 1, 1 },
+        };
+
+        uint8_t srcPixels[1024];
+        uint8_t dstPixels[1024];
+        uint8_t expected[1024];
+        for (size_t i = 0; i < sizeof(srcPixels); ++i)
+        {
+            srcPixels[i] = static_cast<uint8_t>((i * 37 + i / 7) % 251);
+        }
+
+        for (const auto& fmt : formats)
+        {
+            for (const auto& copy : copies)
+            {
+                for (size_t padded = 0; padded < 2; ++padded)
+                {
+                    const size_t srcRowBytes = ((copy.srcWidth + 3) / 4) * fmt.bytesPerBlock;
+                    const size_t dstRowBytes = ((copy.dstWidth + 3) / 4) * fmt.bytesPerBlock;
+                    const size_t srcPitch = srcRowBytes + padded * 13;
+                    const size_t dstPitch = dstRowBytes + padded * 29;
+                    const Image src = { copy.srcWidth, copy.srcHeight, fmt.format, srcPitch,
+                        ((copy.srcHeight - 1) / 4) * srcPitch + srcRowBytes, srcPixels };
+                    const Image dst = { copy.dstWidth, copy.dstHeight, fmt.format, dstPitch,
+                        ((copy.dstHeight - 1) / 4) * dstPitch + dstRowBytes, dstPixels };
+
+                    memset(dstPixels, 0xcd, sizeof(dstPixels));
+                    memset(expected, 0xcd, sizeof(expected));
+                    for (size_t y = 0; y < copy.blockHeight; ++y)
+                    {
+                        for (size_t x = 0; x < copy.blockWidth; ++x)
+                        {
+                            memcpy(expected + (copy.dstBlockY + y) * dstPitch + (copy.dstBlockX + x) * fmt.bytesPerBlock,
+                                srcPixels + (copy.srcBlockY + y) * srcPitch + (copy.srcBlockX + x) * fmt.bytesPerBlock,
+                                fmt.bytesPerBlock);
+                        }
+                    }
+
+                    hr = CopyRectangle(src, copy.rect, dst, TEX_FILTER_DEFAULT, copy.xOffset, copy.yOffset);
+                    if (hr != S_OK)
+                    {
+                        success = false;
+                        printe("Failed BC copy %s format %u padded %zu (%08X)\n",
+                            copy.name, static_cast<unsigned int>(fmt.format), padded, static_cast<unsigned int>(hr));
+                    }
+                    else if (memcmp(dstPixels, expected, sizeof(dstPixels)) != 0)
+                    {
+                        success = false;
+                        printe("BC copy data mismatch %s format %u padded %zu\n",
+                            copy.name, static_cast<unsigned int>(fmt.format), padded);
+                    }
+                }
+            }
+
+            const Image src = { 20, 16, fmt.format, 5 * fmt.bytesPerBlock, 20 * fmt.bytesPerBlock, srcPixels };
+            const Image dst = { 24, 20, fmt.format, 6 * fmt.bytesPerBlock, 30 * fmt.bytesPerBlock, dstPixels };
+            const Rect rect = { 4, 4, 8, 8 };
+            const auto checkFailure = [&](const char* name, const Image& source, const Rect& rct,
+                const Image& dest, size_t x, size_t y, HRESULT expectedHR)
+            {
+                memset(dstPixels, 0xcd, sizeof(dstPixels));
+                memset(expected, 0xcd, sizeof(expected));
+                const HRESULT result = CopyRectangle(source, rct, dest, TEX_FILTER_DEFAULT, x, y);
+                if (result != expectedHR)
+                {
+                    success = false;
+                    printe("Failed BC copy %s format %u (%08X, expected %08X)\n", name,
+                        static_cast<unsigned int>(fmt.format), static_cast<unsigned int>(result),
+                        static_cast<unsigned int>(expectedHR));
+                }
+                if (memcmp(dstPixels, expected, sizeof(dstPixels)) != 0)
+                {
+                    success = false;
+                    printe("BC copy %s modified destination on failure, format %u\n",
+                        name, static_cast<unsigned int>(fmt.format));
+                }
+            };
+
+            const struct
+            {
+                const char* name;
+                Rect rect;
+                size_t xOffset, yOffset;
+            } invalidRects[] =
+            {
+                { "zero width", { 0, 0, 0, 4 }, 0, 0 },
+                { "zero height", { 0, 0, 4, 0 }, 0, 0 },
+                { "source x", { 20, 0, 4, 4 }, 0, 0 },
+                { "source y", { 0, 16, 4, 4 }, 0, 0 },
+                { "source right", { 16, 0, 5, 4 }, 0, 0 },
+                { "source bottom", { 0, 12, 4, 5 }, 0, 0 },
+                { "destination x", { 0, 0, 4, 4 }, 24, 0 },
+                { "destination y", { 0, 0, 4, 4 }, 0, 20 },
+                { "destination right", { 0, 0, 8, 4 }, 20, 0 },
+                { "destination bottom", { 0, 0, 4, 8 }, 0, 16 },
+                { "block footprint right", { 1, 0, 4, 4 }, 20, 0 },
+                { "block footprint bottom", { 0, 1, 4, 4 }, 0, 16 },
+                { "source x overflow", { SIZE_MAX, 0, 4, 4 }, 0, 0 },
+                { "source y overflow", { 0, SIZE_MAX, 4, 4 }, 0, 0 },
+                { "source width overflow", { 4, 0, SIZE_MAX, 4 }, 0, 0 },
+                { "source height overflow", { 0, 4, 4, SIZE_MAX }, 0, 0 },
+                { "destination x overflow", { 0, 0, 4, 4 }, SIZE_MAX, 0 },
+                { "destination y overflow", { 0, 0, 4, 4 }, 0, SIZE_MAX },
+            };
+            for (const auto& invalid : invalidRects)
+            {
+                checkFailure(invalid.name, src, invalid.rect, dst, invalid.xOffset, invalid.yOffset, E_INVALIDARG);
+            }
+
+            auto img = src;
+            img.pixels = nullptr;
+            checkFailure("null source", img, rect, dst, 0, 0, E_POINTER);
+            img = dst;
+            img.pixels = nullptr;
+            checkFailure("null destination", src, rect, img, 0, 0, E_POINTER);
+
+            const DXGI_FORMAT otherFormats[] =
+            {
+                fmt.format == DXGI_FORMAT_BC1_UNORM ? DXGI_FORMAT_BC4_UNORM : DXGI_FORMAT_BC1_UNORM,
+                fmt.format == DXGI_FORMAT_BC7_UNORM ? DXGI_FORMAT_BC3_UNORM : DXGI_FORMAT_BC7_UNORM,
+                DXGI_FORMAT_R8G8B8A8_UNORM,
+            };
+            for (const auto other : otherFormats)
+            {
+                img = dst;
+                img.format = other;
+                checkFailure("format conversion", src, rect, img, 0, 0, HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED));
+                img = src;
+                img.format = other;
+                checkFailure("reverse format conversion", img, rect, dst, 0, 0, HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED));
+            }
+
+            for (size_t i = 0; i < 4; ++i)
+            {
+                auto badSrc = src;
+                auto badDst = dst;
+                switch (i)
+                {
+                case 0:
+                    badSrc.rowPitch = badDst.rowPitch = 0;
+                    break;
+                case 1:
+                    --badSrc.rowPitch;
+                    --badDst.rowPitch;
+                    break;
+                case 2:
+                    badSrc.slicePitch = badDst.slicePitch = 0;
+                    break;
+                case 3:
+                    badSrc.slicePitch = 2 * src.rowPitch + 3 * fmt.bytesPerBlock - 1;
+                    badDst.slicePitch = dst.rowPitch + 2 * fmt.bytesPerBlock - 1;
+                    break;
+                }
+                checkFailure("source storage", badSrc, rect, dst, 0, 0, E_FAIL);
+                checkFailure("destination storage", src, rect, badDst, 0, 0, E_FAIL);
+            }
+        }
+    }
+
     // invalid args
     {
         Image nullin = {};
